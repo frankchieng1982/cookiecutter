@@ -332,7 +332,8 @@ def generate_files(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-) -> str:
+    dry_run: bool = False,
+) -> str | list[str]:
     """Render the templates and saves them to files.
 
     :param repo_dir: Project template input directory.
@@ -345,6 +346,8 @@ def generate_files(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param dry_run: If `True` do not write files to disk or run hooks. Only return
+        list of paths that would be created.
     """
     context = context or OrderedDict([])
 
@@ -354,27 +357,40 @@ def generate_files(
     logger.debug('Generating project from %s...', template_dir)
 
     unrendered_dir = os.path.split(template_dir)[1]
+
+    generated_paths: list[str] = []
+
     try:
         project_dir: Path | str
-        project_dir, output_directory_created = render_and_create_dir(
-            unrendered_dir, context, output_dir, env, overwrite_if_exists
-        )
+        if dry_run:
+            name_tmpl = env.from_string(unrendered_dir)
+            rendered_dirname = name_tmpl.render(**context)
+            project_dir = str(Path(output_dir, rendered_dirname))
+            output_directory_created = not Path(project_dir).exists()
+            generated_paths.append(project_dir)
+        else:
+            project_dir, output_directory_created = render_and_create_dir(
+                unrendered_dir, context, output_dir, env, overwrite_if_exists
+            )
     except UndefinedError as err:
         msg = f"Unable to create project directory '{unrendered_dir}'"
         raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    # We want the Jinja path and the OS paths to match. Consequently, we'll:
-    #   + CD to the template folder
-    #   + Set Jinja's path to '.'
-    #
-    #  In order to build our files to the correct folder(s), we'll use an
-    # absolute path for the target folder (project_dir)
+    if dry_run:
+        return _generate_files_dry_run(
+            template_dir=template_dir,
+            project_dir=project_dir,
+            context=context,
+            output_dir=output_dir,
+            env=env,
+            overwrite_if_exists=overwrite_if_exists,
+            skip_if_file_exists=skip_if_file_exists,
+            generated_paths=generated_paths,
+        )
 
     project_dir = os.path.abspath(project_dir)
     logger.debug('Project directory is %s', project_dir)
 
-    # if we created the output directory, then it's ok to remove it
-    # if rendering fails
     delete_project_on_failure = output_directory_created and not keep_project_on_failure
 
     if accept_hooks:
@@ -386,17 +402,11 @@ def generate_files(
         env.loader = FileSystemLoader(['.', '../templates'])
 
         for root, dirs, files in os.walk('.'):
-            # We must separate the two types of dirs into different lists.
-            # The reason is that we don't want ``os.walk`` to go through the
-            # unrendered directories, since they will just be copied.
             copy_dirs = []
             render_dirs = []
 
             for d in sorted(dirs):
                 d_ = os.path.normpath(os.path.join(root, d))
-                # We check the full path, because that's how it can be
-                # specified in the ``_copy_without_render`` setting, but
-                # we store just the dir name
                 if is_copy_only_path(d_, context):
                     logger.debug('Found copy only path %s', d)
                     copy_dirs.append(d)
@@ -409,15 +419,10 @@ def generate_files(
                 outdir = env.from_string(outdir).render(**context)
                 logger.debug('Copying dir %s to %s without rendering', indir, outdir)
 
-                # The outdir is not the root dir, it is the dir which marked as copy
-                # only in the config file. If the program hits this line, which means
-                # the overwrite_if_exists = True, and root dir exists
                 if os.path.isdir(outdir):
                     shutil.rmtree(outdir)
                 shutil.copytree(indir, outdir)
 
-            # We mutate ``dirs``, because we only want to go through these dirs
-            # recursively
             dirs[:] = render_dirs
             for d in dirs:
                 unrendered_dir = os.path.join(project_dir, root, d)
@@ -464,3 +469,131 @@ def generate_files(
         )
 
     return project_dir
+
+
+def _generate_files_dry_run(
+    template_dir: str,
+    project_dir: str,
+    context: dict[str, Any],
+    output_dir: Path | str,
+    env: Environment,
+    overwrite_if_exists: bool,
+    skip_if_file_exists: bool,
+    generated_paths: list[str],
+) -> list[str]:
+    """Dry run version of generate_files - only collect paths without writing to disk.
+
+    :param template_dir: The template directory to walk.
+    :param project_dir: The target project directory (rendered path).
+    :param context: Cookiecutter context.
+    :param output_dir: Output directory.
+    :param env: Jinja2 environment.
+    :param overwrite_if_exists: Whether to overwrite existing files.
+    :param skip_if_file_exists: Whether to skip existing files.
+    :param generated_paths: List to collect generated paths.
+    :return: List of paths that would be created.
+    """
+    import click
+
+    project_dir_abs = os.path.abspath(project_dir)
+    logger.debug('Dry run: Project directory would be %s', project_dir_abs)
+
+    with work_in(template_dir):
+        env.loader = FileSystemLoader(['.', '../templates'])
+
+        for root, dirs, files in os.walk('.'):
+            copy_dirs = []
+            render_dirs = []
+
+            for d in sorted(dirs):
+                d_ = os.path.normpath(os.path.join(root, d))
+                if is_copy_only_path(d_, context):
+                    logger.debug('Dry run: Found copy only path %s', d)
+                    copy_dirs.append(d)
+                else:
+                    render_dirs.append(d)
+
+            for copy_dir in copy_dirs:
+                indir = os.path.normpath(os.path.join(root, copy_dir))
+                outdir_tmpl = env.from_string(os.path.join(project_dir_abs, indir))
+                outdir = outdir_tmpl.render(**context)
+
+                for dirpath, dirnames, filenames in os.walk(indir):
+                    rel_dir = os.path.relpath(dirpath, indir)
+                    for filename in filenames:
+                        if rel_dir == '.':
+                            src_file = os.path.join(indir, filename)
+                            dst_file = os.path.join(outdir, filename)
+                        else:
+                            src_file = os.path.join(indir, rel_dir, filename)
+                            dst_file = os.path.join(outdir, rel_dir, filename)
+                        dst_file_rendered = env.from_string(dst_file).render(**context)
+                        generated_paths.append(dst_file_rendered)
+
+            dirs[:] = render_dirs
+            for d in dirs:
+                unrendered_dir_path = os.path.join(project_dir_abs, root, d)
+                try:
+                    name_tmpl = env.from_string(unrendered_dir_path)
+                    rendered_dir = name_tmpl.render(**context)
+                    generated_paths.append(rendered_dir)
+                except UndefinedError as err:
+                    _dir = os.path.relpath(unrendered_dir_path, output_dir)
+                    msg = f"Unable to create directory '{_dir}'"
+                    raise UndefinedVariableInTemplate(msg, err, context) from err
+
+            for f in sorted(files):
+                infile = os.path.normpath(os.path.join(root, f))
+                if is_copy_only_path(infile, context):
+                    outfile_tmpl = env.from_string(os.path.join(project_dir_abs, infile))
+                    outfile = outfile_tmpl.render(**context)
+                    generated_paths.append(outfile)
+                    continue
+                try:
+                    outfile_path = _generate_file_dry_run(
+                        project_dir_abs, infile, context, env, skip_if_file_exists
+                    )
+                    if outfile_path:
+                        generated_paths.append(outfile_path)
+                except UndefinedError as err:
+                    msg = f"Unable to create file '{infile}'"
+                    raise UndefinedVariableInTemplate(msg, err, context) from err
+
+    sorted_paths = sorted(set(generated_paths))
+    click.echo('Dry run: the following files/directories would be created:')
+    for path in sorted_paths:
+        click.echo(f'  {path}')
+    return sorted_paths
+
+
+def _generate_file_dry_run(
+    project_dir: str,
+    infile: str,
+    context: dict[str, Any],
+    env: Environment,
+    skip_if_file_exists: bool = False,
+) -> str | None:
+    """Dry run version of generate_file - only compute the output path.
+
+    :param project_dir: Absolute path to the resulting generated project.
+    :param infile: Input file to generate the file from.
+    :param context: Dict for populating the cookiecutter's variables.
+    :param env: Jinja2 template execution environment.
+    :param skip_if_file_exists: Skip if file already exists.
+    :return: The path that would be created, or None if skipped.
+    """
+    logger.debug('Dry run: Processing file %s', infile)
+
+    outfile_tmpl = env.from_string(infile)
+    outfile = os.path.join(project_dir, outfile_tmpl.render(**context))
+    file_name_is_empty = os.path.isdir(outfile)
+    if file_name_is_empty:
+        logger.debug('Dry run: The resulting file name is empty: %s', outfile)
+        return None
+
+    if skip_if_file_exists and os.path.exists(outfile):
+        logger.debug('Dry run: The resulting file already exists: %s', outfile)
+        return None
+
+    logger.debug('Dry run: Would create file at %s', outfile)
+    return outfile
